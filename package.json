@@ -1,6 +1,6 @@
 {
   "name": "toolroom",
-  "version": "1.0.2",
+  "version": "1.0.4",
   "description": "Path access, change detection, deep cloning, freezing, and validation for structured JavaScript values.",
   "repository": {
     "type": "git",
@@ -15,7 +15,13 @@
     "url": "https://masquerade-circus.net"
   },
   "license": "Apache-2.0",
-  "keywords": ["deep-clone", "deep-freeze", "object-path", "change-detection", "validation"],
+  "keywords": [
+    "deep-clone",
+    "deep-freeze",
+    "object-path",
+    "change-detection",
+    "validation"
+  ],
   "type": "commonjs",
   "sideEffects": false,
   "main": "./dist/index.js",
@@ -36,14 +42,18 @@
     },
     "./source": "./src/index.ts"
   },
-  "files": ["src/", "dist/"],
+  "files": [
+    "src/",
+    "dist/"
+  ],
   "scripts": {
     "test": "bun test",
     "build": "bun run scripts/build.ts",
+    "release-test": "release-it --dry-run",
     "release": "release-it"
   },
   "engines": {
-    "node": ">=20.9.0"
+    "node": ">=22.0.0"
   },
   "dependencies": {},
   "devDependencies": {
@@ -55,7 +65,10 @@
   },
   "release-it": {
     "hooks": {
-      "before:bump": ["bun run build", "bun run test"]
+      "before:bump": [
+        "npm run build",
+        "bun run test"
+      ]
     },
     "git": {
       "requireCleanWorkingDir": false,

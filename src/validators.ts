@@ -61,6 +61,15 @@ export function isObject(value: any): value is object {
   return is<object>(value, "object");
 }
 
+export function isPlainObject(value: unknown): value is Record<PropertyKey, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+
+  const prototype: object | null = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
 export function hasLength(value: any, length: number) {
   if (isString(value)) {
     return value.length === length;
@@ -141,3 +150,5 @@ export function pick<T extends object, K extends keyof T>(source: any, keys: K[]
 export function ensureIn<T>(value: T, allowed: readonly T[]): boolean {
   return allowed.includes(value);
 }
+
+export const isNodeJs = Boolean(typeof process !== "undefined" && process.versions && process.versions.node);

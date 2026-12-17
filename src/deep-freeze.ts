@@ -143,3 +143,63 @@ export function deepCloneUnfreeze<T>(obj: T, cloneClassInstances = false, seen =
 
   return clone;
 }
+
+type DeepReadonly<T> = T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> } : T;
+
+type CloneState = {
+  copies: WeakMap<object, object>;
+  pending: { source: object; copy: object }[];
+};
+
+function copyValue({ source, state }: { source: unknown; state: CloneState }): unknown {
+  if (typeof source === "function") {
+    throw new TypeError("deepCloneFreeze does not support functions");
+  }
+  // document.all reports an "undefined" typeof, but Object() preserves its identity.
+  if (typeof source === "undefined" && Object(source) === source) {
+    throw new TypeError("deepCloneFreeze only supports arrays and plain objects");
+  }
+  if (source === null || typeof source !== "object") {
+    return source;
+  }
+
+  const existing = state.copies.get(source);
+  if (existing) {
+    return existing;
+  }
+
+  let copy: object;
+  if (Array.isArray(source)) {
+    copy = [];
+  } else {
+    const prototype: object | null = Object.getPrototypeOf(source);
+    if (prototype !== Object.prototype && prototype !== null) {
+      throw new TypeError("deepCloneFreeze only supports arrays and plain objects");
+    }
+    copy = Object.create(prototype);
+  }
+
+  state.copies.set(source, copy);
+  state.pending.push({ source, copy });
+  return copy;
+}
+
+/** Copies a graph of primitives, arrays, and plain objects, then freezes the copy. */
+export function deepCloneFreeze<T>(value: T): DeepReadonly<T> {
+  const state: CloneState = { copies: new WeakMap(), pending: [] };
+  const result = copyValue({ source: value, state });
+  while (state.pending.length > 0) {
+    const { source, copy } = state.pending.pop()!;
+    for (const key of Reflect.ownKeys(source)) {
+      const descriptor = Object.getOwnPropertyDescriptor(source, key);
+      if (!descriptor || !Object.prototype.hasOwnProperty.call(descriptor, "value")) {
+        throw new TypeError("deepCloneFreeze only supports data properties");
+      }
+      descriptor.value = copyValue({ source: descriptor.value, state });
+      Object.defineProperty(copy, key, descriptor);
+    }
+    Object.freeze(copy);
+  }
+
+  return result as DeepReadonly<T>;
+}

@@ -1,18 +1,26 @@
 import { describe, expect, test as it } from "bun:test";
-import {
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import * as toolroom from "toolroom";
+
+const {
+  deepCloneFreeze,
   deepCloneUnfreeze,
   deepFreeze,
   ensureIn,
   get,
+  getOrCreate,
   hasChanged,
   hasPattern,
   hasProperty,
   isFiniteNumber,
+  isNodeJs,
+  isPlainObject,
   isRecordOf,
   isString,
   isThenable,
   set,
-} from "toolroom";
+} = toolroom;
 
 describe("toolroom", () => {
   describe("get", () => {
@@ -31,22 +39,31 @@ describe("toolroom", () => {
     it("should read a nested value through an existing array index", () => {
       expect(get({ users: [{ name: "Arya" }] }, "users.0.name", "unknown")).toBe("Arya");
     });
+
+    it("should still read inherited values without creating own properties", () => {
+      const target = Object.create({ ui: { theme: "light" } });
+
+      expect(get(target, "ui.theme", "dark")).toBe("light");
+      expect(Object.getOwnPropertyDescriptor(target, "ui")).toBeUndefined();
+    });
   });
 
   describe("set", () => {
-    it("should block prototype pollution paths without modifying the target", () => {
-      // Use a test-local prototype so a regression cannot contaminate other tests.
-      class Target {}
+    it("should throw TypeError for reserved path segments without modifying the target", () => {
+      for (const segment of ["__proto__", "constructor", "prototype"]) {
+        const existing = Object.create(null);
+        const target = { existing };
 
-      for (const segment of ["__proto__", "constructor.prototype", "prototype"]) {
-        const target = new Target();
-        const sibling = new Target();
+        expect(() => set(target, `existing.${segment}`, "dark"), `${segment} at the leaf`).toThrow(TypeError);
+        expect(() => set(target, `missing.${segment}`, "dark"), `${segment} after a missing segment`).toThrow(TypeError);
 
-        set(target, `${segment}.toolroomTestMarker`, true);
+        expect(Reflect.ownKeys(existing), segment).toEqual([]);
+        expect(Object.getOwnPropertyDescriptor(target, "missing"), segment).toBeUndefined();
 
-        expect(Reflect.ownKeys(target), segment).toEqual([]);
-        expect(Reflect.has(sibling, "toolroomTestMarker"), segment).toBe(false);
-        expect(Reflect.has({}, "toolroomTestMarker"), segment).toBe(false);
+        const nested = { theme: "light" };
+        Object.defineProperty(existing, segment, { value: nested });
+        expect(() => set(target, `existing.${segment}.theme`, "dark"), `${segment} in the middle`).toThrow(TypeError);
+        expect(nested.theme, segment).toBe("light");
       }
     });
 
@@ -57,7 +74,243 @@ describe("toolroom", () => {
 
       expect(target).toEqual({ profile: { house: { name: "Stark" } } });
     });
+
+    it("should still create an object over a falsy intermediate on a text path", () => {
+      const target: { ui: { theme: string } | null } = { ui: null };
+
+      set(target, "ui.theme", "dark");
+
+      expect(target.ui?.theme).toBe("dark");
+    });
+
+    it("should overwrite the existing leaf in place", () => {
+      const ui = { theme: "light" };
+      const target = { ui };
+
+      set(target, "ui.theme", "dark");
+
+      expect(target.ui).toBe(ui);
+      expect(ui.theme).toBe("dark");
+    });
   });
+
+  describe("getOrCreate", () => {
+    it("should reject reserved segments without creating a path", () => {
+      expect(typeof getOrCreate).toBe("function");
+
+      for (const segment of ["__proto__", "constructor", "prototype"]) {
+        const target: object = Object.create(null);
+
+        expect(() => getOrCreate(target, `ui.${segment}`, "dark"), segment).toThrow();
+        expect(Reflect.ownKeys(target), segment).toEqual([]);
+      }
+    });
+
+    it("should reject an existing non-container intermediate without replacing it", () => {
+      expect(typeof getOrCreate).toBe("function");
+
+      for (const value of [null, void 0, false, 0, "", "light"]) {
+        const ui = { settings: value };
+        const target = { ui };
+        const label = `${typeof value}: ${String(value)}`;
+
+        expect(() => getOrCreate(target, "ui.settings.theme", "dark"), label).toThrow(TypeError);
+        expect(target.ui, label).toBe(ui);
+        expect(Object.getOwnPropertyDescriptor(ui, "settings"), label).toBeDefined();
+        expect(ui.settings, label).toBe(value);
+      }
+    });
+
+    it("should reject an accessor intermediate without invoking or replacing it", () => {
+      expect(typeof getOrCreate).toBe("function");
+      let reads = 0;
+      let writes = 0;
+      const ui = {};
+      const getUi = () => {
+        reads += 1;
+        return ui;
+      };
+      const setUi = () => {
+        writes += 1;
+      };
+      const target = Object.defineProperty({}, "ui", { get: getUi, set: setUi, configurable: true });
+
+      expect(() => getOrCreate(target, "ui.theme", "dark")).toThrow(TypeError);
+      expect(Object.getOwnPropertyDescriptor(target, "ui")?.get).toBe(getUi);
+      expect(Object.getOwnPropertyDescriptor(target, "ui")?.set).toBe(setUi);
+      expect(Reflect.ownKeys(ui)).toEqual([]);
+      expect(reads).toBe(0);
+      expect(writes).toBe(0);
+    });
+
+    it("should reject an accessor leaf without invoking or replacing it", () => {
+      let reads = 0;
+      const readTheme = () => {
+        reads += 1;
+        return "light";
+      };
+      const target = { ui: Object.defineProperty({}, "theme", { get: readTheme, configurable: true }) };
+
+      expect(() => getOrCreate(target, "ui.theme", "dark")).toThrow(TypeError);
+      expect(Object.getOwnPropertyDescriptor(target.ui, "theme")?.get).toBe(readTheme);
+      expect(reads).toBe(0);
+    });
+
+    it("should reject writing a branch to a non-extensible container without changing it", () => {
+      const ui = Object.preventExtensions({ theme: "dark" });
+      const target = { ui };
+
+      expect(() => getOrCreate(target, "ui.colors.0.name", "blue")).toThrow(TypeError);
+      expect(target.ui).toBe(ui);
+      expect(Reflect.ownKeys(ui)).toEqual(["theme"]);
+      expect(ui.theme).toBe("dark");
+    });
+
+    it("should reject WeakMap keys outside the object and function contract", () => {
+      expect(typeof getOrCreate).toBe("function");
+      const cache = new WeakMap<object, string>();
+
+      for (const key of ["ui", Symbol("ui")]) {
+        expect(() => Reflect.apply(getOrCreate, null, [cache, key, "dark"]), String(key)).toThrow();
+        expect(Reflect.apply(WeakMap.prototype.has, cache, [key]), String(key)).toBe(false);
+      }
+    });
+
+    it("should preserve own data leaves even when their value is undefined or falsy", () => {
+      for (const value of [void 0, null, false, 0, "", "light"]) {
+        const target = { ui: Object.defineProperty({}, "theme", { value, writable: true, configurable: true }) };
+        const label = `${typeof value}: ${String(value)}`;
+
+        expect(getOrCreate(target, "ui.theme", "dark"), label).toBe(value);
+        expect(Object.getOwnPropertyDescriptor(target.ui, "theme"), label).toBeDefined();
+        expect(Object.getOwnPropertyDescriptor(target.ui, "theme")?.value, label).toBe(value);
+      }
+    });
+
+    it("should create an own leaf even when the direct default is undefined", () => {
+      const target = { ui: {} };
+
+      expect(getOrCreate(target, "ui.theme", void 0)).toBeUndefined();
+      expect(Object.getOwnPropertyDescriptor(target.ui, "theme")).toBeDefined();
+      expect(Reflect.get(target.ui, "theme")).toBeUndefined();
+    });
+
+    it("should create an own path without reusing inherited data", () => {
+      const parent = { ui: { theme: "light" } };
+      const target: { ui: { theme: string } } = Object.create(parent);
+
+      expect(getOrCreate(target, "ui.theme", "dark")).toBe("dark");
+      expect(Object.getOwnPropertyDescriptor(target, "ui")?.value).toBe(target.ui);
+      expect(target.ui).not.toBe(parent.ui);
+      expect(target.ui.theme).toBe("dark");
+      expect(parent.ui.theme).toBe("light");
+    });
+
+    it("should create a missing object path with the function default itself", () => {
+      let calls = 0;
+      const theme = () => {
+        calls += 1;
+        return "dark";
+      };
+      const target: { ui?: { theme: () => string } } = {};
+
+      expect(getOrCreate(target, "ui.theme", theme)).toBe(theme);
+      expect(target.ui?.theme).toBe(theme);
+      expect(calls).toBe(0);
+    });
+
+    it("should use literal Map keys and preserve entries whose value is undefined", () => {
+      let calls = 0;
+      const theme = () => {
+        calls += 1;
+        return "dark";
+      };
+      const cache = new Map<string, (() => string) | undefined>([["ui.locale", void 0]]);
+
+      expect(getOrCreate(cache, "ui.locale", theme)).toBeUndefined();
+      expect(cache.has("ui.locale")).toBe(true);
+      expect(cache.get("ui.locale")).toBeUndefined();
+      expect(getOrCreate(cache, "ui.theme", theme)).toBe(theme);
+      expect(cache.get("ui.theme")).toBe(theme);
+      expect(calls).toBe(0);
+    });
+
+    it("should use object and function WeakMap keys and preserve present undefined entries", () => {
+      let calls = 0;
+      const theme = () => {
+        calls += 1;
+        return "dark";
+      };
+      const ui = {};
+      const view = () => "ui";
+      const cache = new WeakMap<object, (() => string) | undefined>([[ui, void 0]]);
+
+      expect(getOrCreate(cache, ui, theme)).toBeUndefined();
+      expect(cache.has(ui)).toBe(true);
+      expect(cache.get(ui)).toBeUndefined();
+      expect(getOrCreate(cache, view, theme)).toBe(theme);
+      expect(cache.get(view)).toBe(theme);
+      expect(calls).toBe(0);
+    });
+  });
+
+  for (const { name, write } of [
+    { name: "set", write: set },
+    { name: "getOrCreate", write: getOrCreate },
+  ]) {
+    describe(`${name} path containers`, () => {
+      it("should treat non-index segments as text when creating containers", () => {
+        for (const key of ["01", "-1", "1e2", "1\n", "4294967295"]) {
+          const target: { items?: Record<string, string> } = {};
+
+          write(target, `items.${key}`, "Needle");
+
+          expect(Array.isArray(target.items), key).toBe(false);
+          expect(target.items?.[key], key).toBe("Needle");
+        }
+      });
+
+      it("should keep existing objects and arrays in place", () => {
+        const byIndex: Record<string, string> = {};
+        const list: { name: string }[] = [];
+        const target = { byIndex, list };
+
+        write(target, "byIndex.0", "Needle");
+        write(target, "list.0.name", "Arya");
+
+        expect(target.byIndex).toBe(byIndex);
+        expect(target.byIndex["0"]).toBe("Needle");
+        expect(target.list).toBe(list);
+        expect(list[0]?.name).toBe("Arya");
+      });
+
+      it("should create an array at a missing segment and keep skipped indices as holes", () => {
+        for (const index of [0, 2]) {
+          const target: { items?: { name: string }[] } = {};
+          const label = `index ${index}`;
+
+          write(target, `items.${index}.name`, "Arya");
+
+          expect(Array.isArray(target.items), label).toBe(true);
+          expect(target.items?.length, label).toBe(index + 1);
+          expect(target.items?.[index]?.name, label).toBe("Arya");
+          for (let skipped = 0; skipped < index; skipped += 1) {
+            expect(Object.getOwnPropertyDescriptor(target.items!, skipped), `hole at ${skipped}`).toBeUndefined();
+          }
+        }
+      });
+
+      it("should recognize the largest valid array index when creating a container", () => {
+        const target: { items?: string[] } = {};
+
+        write(target, "items.4294967294", "Needle");
+
+        expect(Array.isArray(target.items)).toBe(true);
+        expect(target.items?.length).toBe(4294967295);
+        expect(target.items?.[4294967294]).toBe("Needle");
+      });
+    });
+  }
 
   describe("hasChanged", () => {
     it("should return false for the same object reference", () => {
@@ -190,7 +443,214 @@ describe("toolroom", () => {
     });
   });
 
+  describe("deepCloneFreeze", () => {
+    it("should reject unsupported values at the root and inside the input graph", () => {
+      class Profile {
+        name = "Arya";
+      }
+
+      const unsupported = [
+        { label: "Map", value: new Map() },
+        { label: "Set", value: new Set() },
+        { label: "Promise", value: Promise.resolve("Arya") },
+        { label: "class instance", value: new Profile() },
+        { label: "Date", value: new Date(0) },
+        { label: "typed array", value: new Uint8Array(1) },
+        { label: "function", value: () => "Arya" },
+      ];
+
+      expect(typeof deepCloneFreeze).toBe("function");
+      for (const { label, value } of unsupported) {
+        const profile = { name: "Sansa" };
+        const items = [profile, value];
+        const input = { profile, items };
+
+        expect(() => deepCloneFreeze(value), `${label} at root`).toThrow(TypeError);
+        expect(() => deepCloneFreeze(input), `${label} in nested array`).toThrow(TypeError);
+        expect(Object.isFrozen(input), label).toBe(false);
+        expect(Object.isFrozen(items), label).toBe(false);
+        expect(Object.isFrozen(profile), label).toBe(false);
+        expect(Object.isFrozen(value), label).toBe(false);
+        expect(input.items, label).toBe(items);
+        expect(items[0], label).toBe(profile);
+        expect(items[1], label).toBe(value);
+        expect(profile.name, label).toBe("Sansa");
+      }
+    });
+
+    it("should reject accessor properties without reading them or freezing the input", () => {
+      let reads = 0;
+      const profile = { name: "Arya" };
+      const input = { profile };
+      const key = Symbol("alias");
+      Object.defineProperty(profile, key, {
+        get() {
+          reads += 1;
+          return "No One";
+        },
+        configurable: true,
+      });
+
+      expect(typeof deepCloneFreeze).toBe("function");
+      expect(() => deepCloneFreeze(input)).toThrow(TypeError);
+      expect(reads).toBe(0);
+      expect(Object.isFrozen(input)).toBe(false);
+      expect(Object.isFrozen(profile)).toBe(false);
+      expect(input.profile).toBe(profile);
+      expect(profile.name).toBe("Arya");
+    });
+
+    it("should copy array subclasses without retaining their inherited methods", () => {
+      class Items extends Array<{ name: string }> {
+        count() {
+          return this.length;
+        }
+      }
+
+      const item = { name: "Arya" };
+      const items = new Items(3);
+      items[1] = item;
+
+      for (const copy of [deepCloneFreeze(items), deepCloneFreeze({ items }).items]) {
+        expect(copy).not.toBe(items);
+        expect(Object.getPrototypeOf(copy)).toBe(Array.prototype);
+        expect("count" in copy).toBe(false);
+        expect(copy).toHaveLength(3);
+        expect(0 in copy).toBe(false);
+        expect(2 in copy).toBe(false);
+        expect(copy[1]).not.toBe(item);
+        expect(copy[1].name).toBe("Arya");
+        expect(Object.isFrozen(copy)).toBe(true);
+        expect(Object.isFrozen(copy[1])).toBe(true);
+      }
+
+      expect(items.count()).toBe(3);
+      expect(items[1]).toBe(item);
+      expect(Object.isFrozen(items)).toBe(false);
+      expect(Object.isFrozen(item)).toBe(false);
+    });
+
+    it("should return primitive values unchanged", () => {
+      const values = [void 0, null, false, "", 42, -0, NaN, 1n, Symbol("profile")];
+
+      for (const value of values) {
+        expect(Object.is(deepCloneFreeze(value), value), String(value)).toBe(true);
+      }
+    });
+
+    it("should freeze an isolated copy of a graph with cycles and shared references", () => {
+      const profile = { name: "Arya" };
+      const input: { profile: typeof profile; items: unknown[] } = { profile, items: [profile] };
+      input.items.push(input);
+
+      const clone = deepCloneFreeze(input);
+
+      expect(clone).not.toBe(input);
+      expect(clone.items).not.toBe(input.items);
+      expect(clone.profile).not.toBe(profile);
+      expect(clone.items[0]).toBe(clone.profile);
+      expect(clone.items[1]).toBe(clone);
+      expect(Object.isFrozen(clone)).toBe(true);
+      expect(Object.isFrozen(clone.items)).toBe(true);
+      expect(Object.isFrozen(clone.profile)).toBe(true);
+
+      expect(Object.isFrozen(input)).toBe(false);
+      expect(Object.isFrozen(input.items)).toBe(false);
+      expect(Object.isFrozen(profile)).toBe(false);
+      expect(input.items[0]).toBe(profile);
+      expect(input.items[1]).toBe(input);
+      expect(profile.name).toBe("Arya");
+      profile.name = "Sansa";
+      input.items.push("new item");
+      expect(clone.profile.name).toBe("Arya");
+      expect(clone.items).toHaveLength(2);
+    });
+
+    it("should copy nested data properties of an already frozen input", () => {
+      const key = Symbol("profile");
+      const profile = { name: "Arya", items: new Array<string>(3) };
+      profile.items[1] = "Needle";
+      const input: { [key]: typeof profile } = Object.assign(Object.create(null), { [key]: profile });
+      Object.defineProperty(input, "hiddenProfile", { value: profile });
+      Object.defineProperty(input, Symbol.toStringTag, { value: "Profile" });
+      Object.freeze(input);
+
+      const clone = deepCloneFreeze(input);
+
+      expect(clone).not.toBe(input);
+      expect(Object.isFrozen(clone)).toBe(true);
+      expect(Object.getPrototypeOf(clone)).toBe(null);
+      expect(Reflect.get(clone, Symbol.toStringTag)).toBe("Profile");
+      expect(clone[key]).not.toBe(profile);
+      expect(clone[key].name).toBe("Arya");
+      expect(Reflect.get(clone, "hiddenProfile")).toBe(clone[key]);
+      expect(Object.isFrozen(clone[key])).toBe(true);
+      expect(clone[key].items).not.toBe(profile.items);
+      expect(clone[key].items).toHaveLength(3);
+      expect(0 in clone[key].items).toBe(false);
+      expect(clone[key].items[1]).toBe("Needle");
+      expect(2 in clone[key].items).toBe(false);
+      expect(Object.isFrozen(clone[key].items)).toBe(true);
+      expect(Object.isFrozen(profile.items)).toBe(false);
+      expect(Object.isFrozen(profile)).toBe(false);
+    });
+  });
+
+  describe("isNodeJs", () => {
+    it("should be false when the browser script loads without a process global", () => {
+      const bundle = readFileSync(new URL("../dist/index.min.js", import.meta.url), "utf8");
+
+      expect(runInNewContext(`${bundle}\n;globalThis.Toolroom.isNodeJs;`)).toBe(false);
+    });
+
+    it("should be true when the package loads with a Node version", () => {
+      expect(isNodeJs).toBe(true);
+    });
+  });
+
   describe("validators", () => {
+    describe("isPlainObject", () => {
+      it("should reject arrays, class instances, and non-objects", () => {
+        class Profile {
+          name = "Arya";
+        }
+
+        const values = [
+          { label: "array", value: [] },
+          { label: "class instance", value: new Profile() },
+          { label: "null", value: null },
+          { label: "string", value: "Arya" },
+          { label: "function", value: () => "Arya" },
+        ];
+
+        for (const { label, value } of values) {
+          expect(isPlainObject(value), label).toBe(false);
+        }
+      });
+
+      it("should accept ordinary objects with standard or null prototypes", () => {
+        const local = { name: "Arya" };
+        const dictionary: object = Object.assign(Object.create(null), local);
+
+        expect(isPlainObject(local), "local").toBe(true);
+        expect(isPlainObject(dictionary), "null prototype").toBe(true);
+      });
+
+      it("should check the outer shape without reading or requiring cloneable contents", () => {
+        let reads = 0;
+        const profile = {
+          get name() {
+            reads += 1;
+            return "Arya";
+          },
+          displayName: () => "Arya",
+        };
+
+        expect(isPlainObject(profile)).toBe(true);
+        expect(reads).toBe(0);
+      });
+    });
+
     it("should accept strings without coercing other values", () => {
       expect(isString(42)).toBe(false);
       expect(isString(null)).toBe(false);
