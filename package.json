@@ -59,7 +59,7 @@
   "devDependencies": {
     "@types/node": "20.19.43",
     "esbuild": "0.28.2",
-    "release-it": "20.2.1",
+    "release-it": "21.3.0",
     "rollup": "4.70.2",
     "typescript": "6.0.3"
   },
